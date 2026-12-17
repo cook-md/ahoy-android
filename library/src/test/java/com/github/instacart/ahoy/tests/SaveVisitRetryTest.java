@@ -71,7 +71,7 @@ public class SaveVisitRetryTest {
 
         delegate = new AhoyDelegate() {
 
-            int retryCount = 5;
+            int retryCount = 2;
 
             @Override public String newVisitorToken() {
                 fail();

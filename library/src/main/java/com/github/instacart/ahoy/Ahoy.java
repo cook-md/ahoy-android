@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Observable;
@@ -45,6 +46,7 @@ public class Ahoy {
      * Delay applied if a AhoyDelegate newVisit or saveUtms request fails.
      */
     private static final long DEFAULT_REQUEST_RETRY_DELAY = 1000;
+    private static final long MAX_REQUEST_RETRY_DELAY = 60_000;
 
     private final CompositeDisposable scheduledSubscriptions = new CompositeDisposable();
     private final CompositeDisposable updatesSubscription = new CompositeDisposable();
@@ -97,6 +99,13 @@ public class Ahoy {
         public abstract Map<String, Object> getExtras();
     }
 
+    /**
+     * Whether an activity is started. Requests made while none is (an event sent as the app goes to the
+     * background) are tried once; what fails waits in the queue for the next activity or request.
+     */
+    private volatile boolean foreground = false;
+    private final AtomicInteger failuresInARow = new AtomicInteger();
+
     public Ahoy() {
     }
 
@@ -114,6 +123,8 @@ public class Ahoy {
 
         wrapper.setListener(new Listener() {
             @Override public void onActivityCreated() {
+                foreground = true;
+                failuresInARow.set(0);
                 if (!autoStart || shutdown) {
                     return;
                 }
@@ -121,6 +132,8 @@ public class Ahoy {
             }
 
             @Override public void onActivityStarted() {
+                foreground = true;
+                failuresInARow.set(0);
                 if (!autoStart || shutdown) {
                     return;
                 }
@@ -128,6 +141,7 @@ public class Ahoy {
             }
 
             @Override public void onLastOnStop() {
+                foreground = false;
                 updatesSubscription.clear();
                 scheduledSubscriptions.clear();
                 updateLock = false;
@@ -152,6 +166,21 @@ public class Ahoy {
                         }));
     }
 
+    /**
+     * For updates nobody asked for right now: a retry, or the renewal of a visit about to expire. In the
+     * background they would go on for as long as the process lives; the next activity makes up for them.
+     */
+    private void scheduleInForeground(long timestamp) {
+        if (foreground) {
+            scheduleUpdate(timestamp);
+        }
+    }
+
+    /** Doubles from a second up to a minute, so a device that stays offline is not kept busy. */
+    static long retryDelay(int earlierFailures) {
+        return Math.min(DEFAULT_REQUEST_RETRY_DELAY << Math.min(earlierFailures, 6), MAX_REQUEST_RETRY_DELAY);
+    }
+
     private void enqueueExpiredVisitUpdate() {
         synchronized (updateQueue) {
             for (Request request : updateQueue) {
@@ -173,7 +202,7 @@ public class Ahoy {
         synchronized (updateQueue) {
             if (updateQueue.size() == 0) {
                 updateLock = false;
-                scheduleUpdate(visit.expiresAt());
+                scheduleInForeground(visit.expiresAt());
                 return;
             }
 
@@ -195,6 +224,7 @@ public class Ahoy {
             updatesSubscription.add(
                     visitFlowable
                             .subscribe(visit -> {
+                                failuresInARow.set(0);
                                 saveVisit(visit);
                                 synchronized (updateQueue) {
                                     updateQueue.remove(0);
@@ -204,7 +234,8 @@ public class Ahoy {
                             }, throwable -> {
                                 updateLock = false;
                                 Timber.tag(TAG).d(throwable, "failed %s", request);
-                                scheduleUpdate(System.currentTimeMillis() + DEFAULT_REQUEST_RETRY_DELAY);
+                                scheduleInForeground(
+                                        System.currentTimeMillis() + retryDelay(failuresInARow.getAndIncrement()));
                             }));
         }
     }
